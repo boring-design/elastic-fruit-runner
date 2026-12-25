@@ -266,17 +266,20 @@ func (m *Manager) ExecOutput(ctx context.Context, name string, args ...string) (
 // It logs in with the same SSH command as Exec instead of only probing TCP
 // port 22: on macOS launchd services, raw Go TCP dials can fail against Tart
 // bridge addresses even when ssh can connect successfully.
-// Tart can return the address of an earlier VM, so every attempt reads the
-// address again and then checks that this VM still runs.
+// Tart can return the address of an earlier VM, so it reads the address again
+// after every failed attempt and checks that this VM still runs.
 func (m *Manager) WaitReady(ctx context.Context, name string) (string, error) {
-	deadline := time.Now().Add(sshReadyMaxWait)
+	ip, err := m.IPAddress(ctx, name)
+	if err != nil {
+		return "", err
+	}
+	// The time to get the first address does not count as SSH wait time.
+	readyCtx, cancel := context.WithTimeout(ctx, sshReadyMaxWait)
+	defer cancel()
 	backoff := sshReadyInitialBackoff
 
 	for {
-		ip, err := m.IPAddress(ctx, name)
-		if err != nil {
-			return "", err
-		}
+		// The last attempt may end after the SSH wait time, so it uses ctx.
 		probeErr := m.probeSSH(ctx, name, ip)
 		if exitErr := m.exitError(name); exitErr != nil {
 			return "", exitErr
@@ -285,20 +288,24 @@ func (m *Manager) WaitReady(ctx context.Context, name string) (string, error) {
 			return ip, nil
 		}
 
-		if time.Now().After(deadline) {
-			return "", fmt.Errorf("SSH not reachable on %s (%s:22) after %s: last error: %w", name, ip, sshReadyMaxWait, probeErr)
-		}
-		if ctx.Err() != nil {
-			return "", ctx.Err()
-		}
-
 		slog.Info("waiting for SSH", "name", name, "ip", ip, "retry_in", backoff, "err", probeErr)
 		select {
 		case <-time.After(backoff):
-		case <-ctx.Done():
-			return "", ctx.Err()
+		case <-readyCtx.Done():
+			if ctx.Err() != nil {
+				return "", ctx.Err()
+			}
+			return "", fmt.Errorf("SSH not reachable on %s (%s:22) after %s: last error: %w", name, ip, sshReadyMaxWait, probeErr)
 		}
 		backoff = min(backoff*2, sshReadyMaxBackoff)
+
+		// A failed lookup keeps the last address, the next attempt tries again.
+		newIP, err := m.IPAddress(readyCtx, name)
+		if err != nil {
+			slog.Warn("could not read the VM address again, using the last one", "name", name, "ip", ip, "err", err)
+			continue
+		}
+		ip = newIP
 	}
 }
 
