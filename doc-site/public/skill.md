@@ -109,13 +109,13 @@ orgs:
         max_runners: 2
       - name: efr-linux-arm64
         backend: docker
-        image: ghcr.io/quipper/actions-runner:2.337.0
+        image: ghcr.io/quipper/actions-runner:2.339.1
         labels: [self-hosted, linux, arm64]
         max_runners: 4
         platform: linux/arm64
       - name: efr-linux-amd64
         backend: docker
-        image: ghcr.io/quipper/actions-runner:2.337.0
+        image: ghcr.io/quipper/actions-runner:2.339.1
         labels: [self-hosted, linux, x64]
         max_runners: 4
         platform: linux/amd64
