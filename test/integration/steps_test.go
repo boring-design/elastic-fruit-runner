@@ -717,7 +717,7 @@ func initializeScenario(sc *godog.ScenarioContext) {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
 		defer cancel()
 		for {
-			ip, err := state.tartMgr.IPAddress(ctx, state.tartVMName)
+			ip, err := state.tartMgr.WaitReady(ctx, state.tartVMName)
 			if err == nil {
 				state.tartVMIP = ip
 				return nil

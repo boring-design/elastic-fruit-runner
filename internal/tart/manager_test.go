@@ -2,6 +2,7 @@ package tart
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -69,6 +70,29 @@ exit 255
 		if !strings.Contains(err.Error(), want) {
 			t.Fatalf("waitForSSH() error missing %q:\n%v", want, err)
 		}
+	}
+}
+
+func TestWaitReadyReportsNoCapacityWhenIPIsFromEarlierVM(t *testing.T) {
+	dir := t.TempDir()
+	writeFakeTart(t, dir, `
+if [ "$1" = "run" ]; then
+  /bin/sleep 0.2
+  echo "The number of VMs exceeds the system limit" >&2
+  exit 1
+fi
+echo 192.168.64.4
+`)
+	writeFakeSSH(t, dir, "exit 255\n")
+	resetBinpath(t, dir)
+	t.Cleanup(setSSHReadyTimings(10*time.Second, 10*time.Millisecond, 50*time.Millisecond, 5*time.Second))
+
+	m := NewManager()
+	if err := m.Start(context.Background(), "vm-1"); err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+	if _, err := m.WaitReady(context.Background(), "vm-1"); !errors.Is(err, ErrNoCapacity) {
+		t.Fatalf("WaitReady() error = %v, want ErrNoCapacity", err)
 	}
 }
 

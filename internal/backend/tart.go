@@ -166,7 +166,7 @@ nohup ./run.sh --jitconfig "%s" > /tmp/runner.log 2>&1 &
 `, version, version, url, jitConfig)
 }
 
-// startVM boots a cloned VM and waits for its IP. When the host already
+// startVM boots a cloned VM and waits until it accepts SSH logins. When the host already
 // runs as many VMs as macOS allows, it waits for a slot to free up and
 // boots the same clone again, instead of failing the job.
 func (b *TartBackend) startVM(ctx context.Context, name string) error {
@@ -176,12 +176,12 @@ func (b *TartBackend) startVM(ctx context.Context, name string) error {
 		if err := b.tart.Start(ctx, name); err != nil {
 			return fmt.Errorf("start VM: %w", err)
 		}
-		_, err := b.tart.IPAddress(ctx, name)
+		_, err := b.tart.WaitReady(ctx, name)
 		if err == nil {
 			return nil
 		}
 		if !errors.Is(err, tart.ErrNoCapacity) {
-			return fmt.Errorf("VM unreachable: %w", err)
+			return fmt.Errorf("VM not ready: %w", err)
 		}
 		remaining := time.Until(deadline)
 		if remaining <= 0 {

@@ -193,16 +193,8 @@ func (m *Manager) IPAddress(ctx context.Context, name string) (string, error) {
 	slog.Debug("waiting for VM IP", "name", name)
 	cmd := exec.CommandContext(ctx, binpath.Lookup("tart"), "ip", name, "--wait", ipAddressWaitSeconds)
 	out, err := cmd.CombinedOutput()
-	if process != nil {
-		select {
-		case <-process.done:
-			stderr := process.stderr.String()
-			if strings.Contains(stderr, capacityMessage) {
-				return "", fmt.Errorf("VM %s exited before IP was ready: %w: %w\n%s", name, ErrNoCapacity, process.err, stderr)
-			}
-			return "", fmt.Errorf("VM %s exited before IP was ready: %w\n%s", name, process.err, stderr)
-		default:
-		}
+	if exitErr := m.exitError(name); exitErr != nil {
+		return "", exitErr
 	}
 	if err != nil {
 		err = fmt.Errorf("tart ip %s: %w\n%s", name, err, out)
@@ -212,6 +204,42 @@ func (m *Manager) IPAddress(ctx context.Context, name string) (string, error) {
 	}
 	ip := strings.TrimSpace(string(out))
 	span.SetAttributes(attribute.String("vm.ip", ip))
+	return ip, nil
+}
+
+// exitError returns an error when the VM process started by this manager has
+// ended, and nil while the VM runs. It wraps ErrNoCapacity when the host had
+// no free VM slot.
+func (m *Manager) exitError(name string) error {
+	m.mu.Lock()
+	process := m.processes[name]
+	m.mu.Unlock()
+	if process == nil {
+		return nil
+	}
+	select {
+	case <-process.done:
+	default:
+		return nil
+	}
+	stderr := process.stderr.String()
+	if strings.Contains(stderr, capacityMessage) {
+		return fmt.Errorf("VM %s exited before it was ready: %w: %w\n%s", name, ErrNoCapacity, process.err, stderr)
+	}
+	return fmt.Errorf("VM %s exited before it was ready: %w\n%s", name, process.err, stderr)
+}
+
+// WaitReady waits until the VM accepts SSH logins and returns its IP address.
+// An IP address alone does not prove that the VM runs: tart can return the
+// address of an earlier VM while this one is already exiting.
+func (m *Manager) WaitReady(ctx context.Context, name string) (string, error) {
+	ip, err := m.IPAddress(ctx, name)
+	if err != nil {
+		return "", err
+	}
+	if err := m.waitForSSH(ctx, name, ip); err != nil {
+		return "", err
+	}
 	return ip, nil
 }
 
@@ -230,14 +258,8 @@ func (m *Manager) ExecOutput(ctx context.Context, name string, args ...string) (
 	)
 	defer span.End()
 
-	ip, err := m.IPAddress(ctx, name)
+	ip, err := m.WaitReady(ctx, name)
 	if err != nil {
-		span.RecordError(err)
-		span.SetStatus(codes.Error, err.Error())
-		return "", err
-	}
-
-	if err := m.waitForSSH(ctx, name, ip); err != nil {
 		span.RecordError(err)
 		span.SetStatus(codes.Error, err.Error())
 		return "", err
@@ -269,6 +291,9 @@ func (m *Manager) waitForSSH(ctx context.Context, name, ip string) error {
 		}
 		lastErr = err
 
+		if exitErr := m.exitError(name); exitErr != nil {
+			return exitErr
+		}
 		if time.Now().After(deadline) {
 			return fmt.Errorf("SSH not reachable on %s (%s:22) after %s: last error: %w", name, ip, sshReadyMaxWait, lastErr)
 		}
