@@ -14,9 +14,9 @@ import (
 func TestWaitForSSHUsesSSHTransport(t *testing.T) {
 	dir := t.TempDir()
 	argsFile := filepath.Join(dir, "args")
-	writeFakeSSHPass(t, dir, `
+	writeFakeSSH(t, dir, `
 printf '%s\n' "$@" > "`+argsFile+`"
-exit 0
+[ "$SSH_ASKPASS_REQUIRE" = "force" ] && [ "$("$SSH_ASKPASS")" = "admin" ]
 `)
 	resetBinpath(t, dir)
 
@@ -27,12 +27,10 @@ exit 0
 
 	argsBytes, err := os.ReadFile(argsFile)
 	if err != nil {
-		t.Fatalf("read sshpass args: %v", err)
+		t.Fatalf("read ssh args: %v", err)
 	}
 	args := string(argsBytes)
 	for _, want := range []string{
-		"-p\nadmin\n",
-		"ssh\n",
 		"PubkeyAuthentication=no\n",
 		"PreferredAuthentications=password,keyboard-interactive\n",
 		"ConnectTimeout=5\n",
@@ -41,14 +39,14 @@ exit 0
 		"true\n",
 	} {
 		if !strings.Contains(args, want) {
-			t.Fatalf("sshpass args missing %q:\n%s", want, args)
+			t.Fatalf("ssh args missing %q:\n%s", want, args)
 		}
 	}
 }
 
 func TestWaitForSSHReportsLastReadinessError(t *testing.T) {
 	dir := t.TempDir()
-	writeFakeSSHPass(t, dir, `
+	writeFakeSSH(t, dir, `
 echo "connect: no route to host" >&2
 exit 255
 `)
@@ -107,12 +105,12 @@ exit 64
 	}
 }
 
-func writeFakeSSHPass(t *testing.T, dir, body string) {
+func writeFakeSSH(t *testing.T, dir, body string) {
 	t.Helper()
-	path := filepath.Join(dir, "sshpass")
+	path := filepath.Join(dir, "ssh")
 	script := "#!/bin/sh\n" + body
 	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
-		t.Fatalf("write fake sshpass: %v", err)
+		t.Fatalf("write fake ssh: %v", err)
 	}
 }
 

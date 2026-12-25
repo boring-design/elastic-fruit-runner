@@ -68,7 +68,7 @@ jobs:
           brew_prefix="$("$brew_bin" --prefix)"
           echo "$brew_prefix/bin" >> "$GITHUB_PATH"
 
-          for tool in tart sshpass gpg; do
+          for tool in tart gpg; do
             tool_path="$brew_prefix/bin/$tool"
             if [ ! -x "$tool_path" ]; then
               echo "::error::Required Tart integration tool is missing: path=$tool_path"
@@ -77,7 +77,6 @@ jobs:
           done
 
           "$brew_prefix/bin/tart" --version
-          "$brew_prefix/bin/sshpass" -V
           "$brew_prefix/bin/gpg" --version
 
           tart_keychain="$RUNNER_TEMP/tart-login.keychain"

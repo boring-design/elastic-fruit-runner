@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -23,6 +24,12 @@ import (
 var tracer = otel.Tracer("github.com/boring-design/elastic-fruit-runner/internal/tart")
 
 const ipAddressWaitSeconds = "180"
+
+// Login of the Cirrus Labs macOS base images.
+const (
+	vmUser     = "admin"
+	vmPassword = "admin"
+)
 
 // capacityMessage is what `tart run` prints when the host already runs
 // as many macOS VMs as the system allows.
@@ -236,19 +243,15 @@ func (m *Manager) ExecOutput(ctx context.Context, name string, args ...string) (
 		return "", err
 	}
 
-	sshArgs := m.buildSSHArgs(ip, args...)
 	slog.Debug("ssh exec in VM", "name", name, "ip", ip)
-	var buf bytes.Buffer
-	cmd := exec.CommandContext(ctx, binpath.Lookup("sshpass"), sshArgs...)
-	cmd.Stdout = &buf
-	cmd.Stderr = &buf
-	if err := cmd.Run(); err != nil {
-		err = fmt.Errorf("ssh exec %s (%s): %w\n%s", name, ip, err, buf.Bytes())
+	output, err := m.runSSH(ctx, ip, args...)
+	if err != nil {
+		err = fmt.Errorf("ssh exec %s (%s): %w\n%s", name, ip, err, output)
 		span.RecordError(err)
 		span.SetStatus(codes.Error, err.Error())
 		return "", err
 	}
-	return buf.String(), nil
+	return output, nil
 }
 
 // waitForSSH verifies the actual SSH transport used by Exec instead of only
@@ -287,12 +290,9 @@ func (m *Manager) probeSSH(ctx context.Context, name, ip string) error {
 	attemptCtx, cancel := context.WithTimeout(ctx, sshReadyAttemptTimeout)
 	defer cancel()
 
-	var buf bytes.Buffer
-	cmd := exec.CommandContext(attemptCtx, binpath.Lookup("sshpass"), m.buildSSHArgs(ip, "true")...)
-	cmd.Stdout = &buf
-	cmd.Stderr = &buf
-	if err := cmd.Run(); err != nil {
-		output := strings.TrimSpace(buf.String())
+	output, err := m.runSSH(attemptCtx, ip, "true")
+	if err != nil {
+		output = strings.TrimSpace(output)
 		if output != "" {
 			return fmt.Errorf("ssh readiness probe %s (%s): %w: %s", name, ip, err, output)
 		}
@@ -336,12 +336,35 @@ func (m *Manager) Delete(ctx context.Context, name string) error {
 	return nil
 }
 
-// buildSSHArgs constructs sshpass + ssh arguments for executing a command in the VM.
-// Uses admin:admin credentials (Cirrus Labs macos base image default).
+// runSSH runs a command in the VM and returns stdout and stderr together.
+// ssh gets the password from a small script (SSH_ASKPASS) and not from a
+// terminal. Tools that fake a terminal, like sshpass, sometimes fail on macOS,
+// and then ssh sends an empty password.
+func (m *Manager) runSSH(ctx context.Context, ip string, args ...string) (string, error) {
+	dir, err := os.MkdirTemp("", "efr-ssh-")
+	if err != nil {
+		return "", fmt.Errorf("create folder for the ssh password script of VM %s: %w", ip, err)
+	}
+	defer func() {
+		_ = os.RemoveAll(dir)
+	}()
+	passwordScript := filepath.Join(dir, "password.sh")
+	if err := os.WriteFile(passwordScript, []byte("#!/bin/sh\necho "+vmPassword+"\n"), 0o700); err != nil {
+		return "", fmt.Errorf("write ssh password script %s for VM %s: %w", passwordScript, ip, err)
+	}
+
+	var buf bytes.Buffer
+	cmd := exec.CommandContext(ctx, binpath.Lookup("ssh"), m.buildSSHArgs(ip, args...)...)
+	cmd.Env = append(os.Environ(), "SSH_ASKPASS="+passwordScript, "SSH_ASKPASS_REQUIRE=force")
+	cmd.Stdout = &buf
+	cmd.Stderr = &buf
+	err = cmd.Run()
+	return buf.String(), err
+}
+
+// buildSSHArgs constructs the ssh arguments for executing a command in the VM.
 func (m *Manager) buildSSHArgs(ip string, args ...string) []string {
 	sshArgs := []string{
-		"-p", "admin",
-		"ssh",
 		"-o", "StrictHostKeyChecking=no",
 		"-o", "UserKnownHostsFile=/dev/null",
 		"-o", "LogLevel=ERROR",
@@ -349,7 +372,7 @@ func (m *Manager) buildSSHArgs(ip string, args ...string) []string {
 		"-o", "PreferredAuthentications=password,keyboard-interactive",
 		"-o", "ConnectTimeout=5",
 		"-o", "ConnectionAttempts=1",
-		"admin@" + ip,
+		vmUser + "@" + ip,
 	}
 	return append(sshArgs, args...)
 }
