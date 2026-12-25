@@ -274,12 +274,10 @@ func (m *Manager) WaitReady(ctx context.Context, name string) (string, error) {
 		return "", err
 	}
 	// The time to get the first address does not count as SSH wait time.
-	readyCtx, cancel := context.WithTimeout(ctx, sshReadyMaxWait)
-	defer cancel()
+	deadline := time.Now().Add(sshReadyMaxWait)
 	backoff := sshReadyInitialBackoff
 
 	for {
-		// The last attempt may end after the SSH wait time, so it uses ctx.
 		probeErr := m.probeSSH(ctx, name, ip)
 		if exitErr := m.exitError(name); exitErr != nil {
 			return "", exitErr
@@ -288,19 +286,24 @@ func (m *Manager) WaitReady(ctx context.Context, name string) (string, error) {
 			return ip, nil
 		}
 
-		slog.Info("waiting for SSH", "name", name, "ip", ip, "retry_in", backoff, "err", probeErr)
-		select {
-		case <-time.After(backoff):
-		case <-readyCtx.Done():
-			if ctx.Err() != nil {
-				return "", ctx.Err()
-			}
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
 			return "", fmt.Errorf("SSH not reachable on %s (%s:22) after %s: last error: %w", name, ip, sshReadyMaxWait, probeErr)
+		}
+
+		wait := min(backoff, remaining)
+		slog.Info("waiting for SSH", "name", name, "ip", ip, "retry_in", wait, "err", probeErr)
+		select {
+		case <-time.After(wait):
+		case <-ctx.Done():
+			return "", ctx.Err()
 		}
 		backoff = min(backoff*2, sshReadyMaxBackoff)
 
 		// A failed lookup keeps the last address, the next attempt tries again.
-		newIP, err := m.IPAddress(readyCtx, name)
+		lookupCtx, cancel := context.WithTimeout(ctx, sshReadyAttemptTimeout)
+		newIP, err := m.IPAddress(lookupCtx, name)
+		cancel()
 		if err != nil {
 			slog.Warn("could not read the VM address again, using the last one", "name", name, "ip", ip, "err", err)
 			continue
