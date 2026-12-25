@@ -183,7 +183,7 @@ func (m *Manager) IPAddress(ctx context.Context, name string) (string, error) {
 			}
 		}()
 	}
-	slog.Info("waiting for VM IP", "name", name)
+	slog.Debug("waiting for VM IP", "name", name)
 	cmd := exec.CommandContext(ctx, binpath.Lookup("tart"), "ip", name, "--wait", ipAddressWaitSeconds)
 	out, err := cmd.CombinedOutput()
 	if process != nil {
@@ -237,7 +237,7 @@ func (m *Manager) ExecOutput(ctx context.Context, name string, args ...string) (
 	}
 
 	sshArgs := m.buildSSHArgs(ip, args...)
-	slog.Info("ssh exec in VM", "name", name, "ip", ip, "args", args)
+	slog.Debug("ssh exec in VM", "name", name, "ip", ip)
 	var buf bytes.Buffer
 	cmd := exec.CommandContext(ctx, binpath.Lookup("sshpass"), sshArgs...)
 	cmd.Stdout = &buf
@@ -345,6 +345,8 @@ func (m *Manager) buildSSHArgs(ip string, args ...string) []string {
 		"-o", "StrictHostKeyChecking=no",
 		"-o", "UserKnownHostsFile=/dev/null",
 		"-o", "LogLevel=ERROR",
+		"-o", "PubkeyAuthentication=no",
+		"-o", "PreferredAuthentications=password,keyboard-interactive",
 		"-o", "ConnectTimeout=5",
 		"-o", "ConnectionAttempts=1",
 		"admin@" + ip,

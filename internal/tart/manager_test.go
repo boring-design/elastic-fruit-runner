@@ -33,6 +33,8 @@ exit 0
 	for _, want := range []string{
 		"-p\nadmin\n",
 		"ssh\n",
+		"PubkeyAuthentication=no\n",
+		"PreferredAuthentications=password,keyboard-interactive\n",
 		"ConnectTimeout=5\n",
 		"ConnectionAttempts=1\n",
 		"admin@192.168.64.3\n",

@@ -109,21 +109,10 @@ func (b *TartBackend) Run(ctx context.Context, name, jitConfig string) error {
 
 	url := fmt.Sprintf(runnerDownloadURL, version, version)
 
-	// Download runner binary if not already present, then launch it in the
-	// background. nohup ensures the runner process outlives this tart exec call.
-	script := fmt.Sprintf(`
-set -euo pipefail
-mkdir -p ~/actions-runner && cd ~/actions-runner
-
-if [ ! -f ./run.sh ]; then
-  echo "Downloading actions/runner %s..."
-  curl -fsSL -o runner.tar.gz "%s"
-  tar xzf runner.tar.gz
-  rm runner.tar.gz
-fi
-
-nohup ./run.sh --jitconfig "%s" > /tmp/runner.log 2>&1 &
-`, version, url, jitConfig)
+	// Download or upgrade runner binary when missing or older than the latest
+	// release, then launch it in the background. nohup ensures the runner
+	// process outlives this tart exec call.
+	script := startRunnerScript(version, url, jitConfig)
 
 	if err := b.tart.Exec(ctx, name, "bash", "-c", script); err != nil {
 		err = fmt.Errorf("start runner in VM %s: %w", name, err)
@@ -132,6 +121,49 @@ nohup ./run.sh --jitconfig "%s" > /tmp/runner.log 2>&1 &
 		return err
 	}
 	return nil
+}
+
+// startRunnerScript builds the VM bootstrap command that ensures actions/runner
+// is present and at least `version` before starting it with the JIT config.
+func startRunnerScript(version, url, jitConfig string) string {
+	return fmt.Sprintf(`
+set -euo pipefail
+mkdir -p "$HOME/actions-runner"
+cd "$HOME/actions-runner"
+
+installed=""
+if [ -x ./config.sh ]; then
+  installed=$(./config.sh --version 2>/dev/null | tr -d '[:space:]' || true)
+fi
+
+need_download=0
+if [ ! -f ./run.sh ] || ! printf '%%s\n' "$installed" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+  need_download=1
+elif awk -v a="$installed" -v b="%s" 'BEGIN {
+  na = split(a, pa, "."); nb = split(b, pb, ".");
+  n = (na > nb ? na : nb);
+  for (i = 1; i <= n; i++) {
+    va = (i <= na ? pa[i] + 0 : 0);
+    vb = (i <= nb ? pb[i] + 0 : 0);
+    if (va < vb) exit 0;
+    if (va > vb) exit 1;
+  }
+  exit 1;
+}'; then
+  need_download=1
+fi
+
+if [ "$need_download" -eq 1 ]; then
+  echo "Downloading actions/runner %s (installed: ${installed:-none})..."
+  curl -fsSL -o runner.tar.gz "%s"
+  tar -tzf runner.tar.gz >/dev/null
+  rm -rf "$HOME/actions-runner/bin" "$HOME/actions-runner/externals"
+  tar xzf runner.tar.gz
+  rm -f runner.tar.gz
+fi
+
+nohup ./run.sh --jitconfig "%s" > /tmp/runner.log 2>&1 &
+`, version, version, url, jitConfig)
 }
 
 // startVM boots a cloned VM and waits for its IP. When the host already
