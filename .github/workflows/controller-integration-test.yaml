@@ -20,12 +20,13 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # These two start runner containers. Elastic Fruit runners have no Docker.
           - name: PAT
-            runs-on: [self-hosted, linux, arm64]
+            runs-on: ubuntu-latest
             features: ../../features/config,../../features/binpath,../../features/jobstore,../../features/vitals,../../features/management
             needs-app-key: false
           - name: GitHub App
-            runs-on: [self-hosted, linux, arm64]
+            runs-on: ubuntu-latest
             features: ../../features/config,../../features/binpath,../../features/jobstore,../../features/vitals,../../features/management
             needs-app-key: true
           - name: Tart
@@ -67,7 +68,7 @@ jobs:
           brew_prefix="$("$brew_bin" --prefix)"
           echo "$brew_prefix/bin" >> "$GITHUB_PATH"
 
-          for tool in tart sshpass gpg; do
+          for tool in tart gpg; do
             tool_path="$brew_prefix/bin/$tool"
             if [ ! -x "$tool_path" ]; then
               echo "::error::Required Tart integration tool is missing: path=$tool_path"
@@ -76,7 +77,6 @@ jobs:
           done
 
           "$brew_prefix/bin/tart" --version
-          "$brew_prefix/bin/sshpass" -V
           "$brew_prefix/bin/gpg" --version
 
           tart_keychain="$RUNNER_TEMP/tart-login.keychain"

@@ -27,7 +27,8 @@ jobs:
     #   github.event.pull_request.user.login == 'new-developer' ||
     #   github.event.pull_request.author_association == 'FIRST_TIME_CONTRIBUTOR'
 
-    runs-on: [self-hosted, linux, arm64]
+    # The GitHub MCP server of the action runs in Docker.
+    runs-on: ubuntu-latest
     permissions:
       contents: read
       issues: read

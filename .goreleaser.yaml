@@ -37,7 +37,6 @@ brews:
     license: AGPL-3.0
     dependencies:
       - name: openai/tools/tart
-      - name: sshpass
     install: |
       bin.install "elastic-fruit-runner"
     service: |

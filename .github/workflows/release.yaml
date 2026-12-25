@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   goreleaser:
-    runs-on: [self-hosted, macos, arm64]
+    runs-on: elastic-fruit-macos
     steps:
       - uses: actions/checkout@v4
         with:
@@ -47,7 +47,7 @@ jobs:
           HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
 
   docker-amd64:
-    runs-on: [self-hosted, linux, x64]
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
@@ -93,7 +93,7 @@ jobs:
           docker push ghcr.io/${{ github.repository }}:${{ steps.version.outputs.tag }}-amd64
 
   docker-arm64:
-    runs-on: [self-hosted, linux, arm64]
+    runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
 
@@ -139,7 +139,7 @@ jobs:
           docker push ghcr.io/${{ github.repository }}:${{ steps.version.outputs.tag }}-arm64
 
   docker-manifest:
-    runs-on: [self-hosted, linux, x64]
+    runs-on: ubuntu-latest
     needs: [docker-amd64, docker-arm64]
     steps:
       - uses: docker/login-action@v3

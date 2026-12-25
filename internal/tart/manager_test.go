@@ -2,6 +2,7 @@ package tart
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,28 +12,27 @@ import (
 	"github.com/boring-design/elastic-fruit-runner/internal/binpath"
 )
 
-func TestWaitForSSHUsesSSHTransport(t *testing.T) {
+func TestWaitReadyUsesSSHTransport(t *testing.T) {
 	dir := t.TempDir()
 	argsFile := filepath.Join(dir, "args")
-	writeFakeSSHPass(t, dir, `
+	writeFakeSSH(t, dir, `
 printf '%s\n' "$@" > "`+argsFile+`"
-exit 0
+[ "$SSH_ASKPASS_REQUIRE" = "force" ] && [ "$("$SSH_ASKPASS")" = "admin" ]
 `)
+	writeFakeTart(t, dir, "echo 192.168.64.3\n")
 	resetBinpath(t, dir)
 
 	m := NewManager()
-	if err := m.waitForSSH(context.Background(), "vm-1", "192.168.64.3"); err != nil {
-		t.Fatalf("waitForSSH() error = %v", err)
+	if _, err := m.WaitReady(context.Background(), "vm-1"); err != nil {
+		t.Fatalf("WaitReady() error = %v", err)
 	}
 
 	argsBytes, err := os.ReadFile(argsFile)
 	if err != nil {
-		t.Fatalf("read sshpass args: %v", err)
+		t.Fatalf("read ssh args: %v", err)
 	}
 	args := string(argsBytes)
 	for _, want := range []string{
-		"-p\nadmin\n",
-		"ssh\n",
 		"PubkeyAuthentication=no\n",
 		"PreferredAuthentications=password,keyboard-interactive\n",
 		"ConnectTimeout=5\n",
@@ -41,25 +41,28 @@ exit 0
 		"true\n",
 	} {
 		if !strings.Contains(args, want) {
-			t.Fatalf("sshpass args missing %q:\n%s", want, args)
+			t.Fatalf("ssh args missing %q:\n%s", want, args)
 		}
 	}
 }
 
-func TestWaitForSSHReportsLastReadinessError(t *testing.T) {
+func TestWaitReadyReportsLastReadinessError(t *testing.T) {
 	dir := t.TempDir()
-	writeFakeSSHPass(t, dir, `
+	writeFakeSSH(t, dir, `
 echo "connect: no route to host" >&2
 exit 255
 `)
+	writeFakeTart(t, dir, "echo 192.168.64.3\n")
 	resetBinpath(t, dir)
-	restore := setSSHReadyTimings(15*time.Millisecond, time.Millisecond, time.Millisecond, 10*time.Millisecond)
+	// The attempt timeout must leave time to start the fake sshpass on a slow runner,
+	// or the attempt is killed before it prints its error.
+	restore := setSSHReadyTimings(15*time.Millisecond, time.Millisecond, time.Millisecond, 5*time.Second)
 	t.Cleanup(restore)
 
 	m := NewManager()
-	err := m.waitForSSH(context.Background(), "vm-1", "192.168.64.3")
+	_, err := m.WaitReady(context.Background(), "vm-1")
 	if err == nil {
-		t.Fatal("waitForSSH() error = nil, want failure")
+		t.Fatal("WaitReady() error = nil, want failure")
 	}
 	for _, want := range []string{
 		"SSH not reachable on vm-1 (192.168.64.3:22)",
@@ -67,8 +70,53 @@ exit 255
 		"connect: no route to host",
 	} {
 		if !strings.Contains(err.Error(), want) {
-			t.Fatalf("waitForSSH() error missing %q:\n%v", want, err)
+			t.Fatalf("WaitReady() error missing %q:\n%v", want, err)
 		}
+	}
+}
+
+func TestWaitReadyReportsNoCapacityWhenIPIsFromEarlierVM(t *testing.T) {
+	dir := t.TempDir()
+	writeFakeTart(t, dir, `
+if [ "$1" = "run" ]; then
+  /bin/sleep 0.2
+  echo "The number of VMs exceeds the system limit" >&2
+  exit 1
+fi
+echo 192.168.64.4
+`)
+	writeFakeSSH(t, dir, "exit 255\n")
+	resetBinpath(t, dir)
+	t.Cleanup(setSSHReadyTimings(10*time.Second, 10*time.Millisecond, 50*time.Millisecond, 5*time.Second))
+
+	m := NewManager()
+	if err := m.Start(context.Background(), "vm-1"); err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+	if _, err := m.WaitReady(context.Background(), "vm-1"); !errors.Is(err, ErrNoCapacity) {
+		t.Fatalf("WaitReady() error = %v, want ErrNoCapacity", err)
+	}
+}
+
+func TestWaitReadyUsesNewAddressWhenItChanges(t *testing.T) {
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "asked")
+	writeFakeTart(t, dir, `
+if [ -f "`+marker+`" ]; then echo 192.168.64.8; else : > "`+marker+`"; echo 192.168.64.3; fi
+`)
+	writeFakeSSH(t, dir, `
+case "$*" in *admin@192.168.64.8*) exit 0 ;; esac
+exit 255
+`)
+	resetBinpath(t, dir)
+	t.Cleanup(setSSHReadyTimings(10*time.Second, 10*time.Millisecond, 50*time.Millisecond, 5*time.Second))
+
+	ip, err := NewManager().WaitReady(context.Background(), "vm-1")
+	if err != nil {
+		t.Fatalf("WaitReady() error = %v", err)
+	}
+	if ip != "192.168.64.8" {
+		t.Fatalf("WaitReady() = %q, want 192.168.64.8", ip)
 	}
 }
 
@@ -105,12 +153,12 @@ exit 64
 	}
 }
 
-func writeFakeSSHPass(t *testing.T, dir, body string) {
+func writeFakeSSH(t *testing.T, dir, body string) {
 	t.Helper()
-	path := filepath.Join(dir, "sshpass")
+	path := filepath.Join(dir, "ssh")
 	script := "#!/bin/sh\n" + body
 	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
-		t.Fatalf("write fake sshpass: %v", err)
+		t.Fatalf("write fake ssh: %v", err)
 	}
 }
 

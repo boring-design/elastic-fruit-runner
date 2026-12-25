@@ -717,7 +717,7 @@ func initializeScenario(sc *godog.ScenarioContext) {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
 		defer cancel()
 		for {
-			ip, err := state.tartMgr.IPAddress(ctx, state.tartVMName)
+			ip, err := state.tartMgr.WaitReady(ctx, state.tartVMName)
 			if err == nil {
 				state.tartVMIP = ip
 				return nil
@@ -868,7 +868,7 @@ func (s *scenarioState) buildMgmtConfig(auth config.AuthConfig) error {
 	parts := strings.Split(strings.TrimRight(configURL, "/"), "/")
 	orgName := parts[len(parts)-1]
 
-	image := envOrDefault("EFR_TEST_RUNNER_IMAGE", "ghcr.io/quipper/actions-runner:2.337.0")
+	image := envOrDefault("EFR_TEST_RUNNER_IMAGE", "ghcr.io/quipper/actions-runner:2.339.1")
 	s.scaleSetName = "efr-test-" + randomSuffix()
 	s.cfg = &config.Config{
 		Orgs: []config.OrgConfig{

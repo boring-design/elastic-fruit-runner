@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -23,6 +24,12 @@ import (
 var tracer = otel.Tracer("github.com/boring-design/elastic-fruit-runner/internal/tart")
 
 const ipAddressWaitSeconds = "180"
+
+// Login of the Cirrus Labs macOS base images.
+const (
+	vmUser     = "admin"
+	vmPassword = "admin"
+)
 
 // capacityMessage is what `tart run` prints when the host already runs
 // as many macOS VMs as the system allows.
@@ -186,16 +193,8 @@ func (m *Manager) IPAddress(ctx context.Context, name string) (string, error) {
 	slog.Debug("waiting for VM IP", "name", name)
 	cmd := exec.CommandContext(ctx, binpath.Lookup("tart"), "ip", name, "--wait", ipAddressWaitSeconds)
 	out, err := cmd.CombinedOutput()
-	if process != nil {
-		select {
-		case <-process.done:
-			stderr := process.stderr.String()
-			if strings.Contains(stderr, capacityMessage) {
-				return "", fmt.Errorf("VM %s exited before IP was ready: %w: %w\n%s", name, ErrNoCapacity, process.err, stderr)
-			}
-			return "", fmt.Errorf("VM %s exited before IP was ready: %w\n%s", name, process.err, stderr)
-		default:
-		}
+	if exitErr := m.exitError(name); exitErr != nil {
+		return "", exitErr
 	}
 	if err != nil {
 		err = fmt.Errorf("tart ip %s: %w\n%s", name, err, out)
@@ -206,6 +205,28 @@ func (m *Manager) IPAddress(ctx context.Context, name string) (string, error) {
 	ip := strings.TrimSpace(string(out))
 	span.SetAttributes(attribute.String("vm.ip", ip))
 	return ip, nil
+}
+
+// exitError returns an error when the VM process started by this manager has
+// ended, and nil while the VM runs. It wraps ErrNoCapacity when the host had
+// no free VM slot.
+func (m *Manager) exitError(name string) error {
+	m.mu.Lock()
+	process := m.processes[name]
+	m.mu.Unlock()
+	if process == nil {
+		return nil
+	}
+	select {
+	case <-process.done:
+	default:
+		return nil
+	}
+	stderr := process.stderr.String()
+	if strings.Contains(stderr, capacityMessage) {
+		return fmt.Errorf("VM %s exited before it was ready: %w: %w\n%s", name, ErrNoCapacity, process.err, stderr)
+	}
+	return fmt.Errorf("VM %s exited before it was ready: %w\n%s", name, process.err, stderr)
 }
 
 // Exec runs a command inside the VM via SSH (using `tart ip` to discover the address).
@@ -223,63 +244,71 @@ func (m *Manager) ExecOutput(ctx context.Context, name string, args ...string) (
 	)
 	defer span.End()
 
-	ip, err := m.IPAddress(ctx, name)
+	ip, err := m.WaitReady(ctx, name)
 	if err != nil {
 		span.RecordError(err)
 		span.SetStatus(codes.Error, err.Error())
 		return "", err
 	}
 
-	if err := m.waitForSSH(ctx, name, ip); err != nil {
-		span.RecordError(err)
-		span.SetStatus(codes.Error, err.Error())
-		return "", err
-	}
-
-	sshArgs := m.buildSSHArgs(ip, args...)
 	slog.Debug("ssh exec in VM", "name", name, "ip", ip)
-	var buf bytes.Buffer
-	cmd := exec.CommandContext(ctx, binpath.Lookup("sshpass"), sshArgs...)
-	cmd.Stdout = &buf
-	cmd.Stderr = &buf
-	if err := cmd.Run(); err != nil {
-		err = fmt.Errorf("ssh exec %s (%s): %w\n%s", name, ip, err, buf.Bytes())
+	output, err := m.runSSH(ctx, ip, args...)
+	if err != nil {
+		err = fmt.Errorf("ssh exec %s (%s): %w\n%s", name, ip, err, output)
 		span.RecordError(err)
 		span.SetStatus(codes.Error, err.Error())
 		return "", err
 	}
-	return buf.String(), nil
+	return output, nil
 }
 
-// waitForSSH verifies the actual SSH transport used by Exec instead of only
-// probing TCP port 22. On macOS launchd services, raw Go TCP dials can fail
-// against Tart bridge addresses even when ssh can connect successfully.
-func (m *Manager) waitForSSH(ctx context.Context, name, ip string) error {
+// WaitReady waits until the VM accepts SSH logins and returns its IP address.
+// It logs in with the same SSH command as Exec instead of only probing TCP
+// port 22: on macOS launchd services, raw Go TCP dials can fail against Tart
+// bridge addresses even when ssh can connect successfully.
+// Tart can return the address of an earlier VM, so it reads the address again
+// after every failed attempt and checks that this VM still runs.
+func (m *Manager) WaitReady(ctx context.Context, name string) (string, error) {
+	ip, err := m.IPAddress(ctx, name)
+	if err != nil {
+		return "", err
+	}
+	// The time to get the first address does not count as SSH wait time.
 	deadline := time.Now().Add(sshReadyMaxWait)
 	backoff := sshReadyInitialBackoff
-	var lastErr error
 
 	for {
-		err := m.probeSSH(ctx, name, ip)
-		if err == nil {
-			return nil
+		probeErr := m.probeSSH(ctx, name, ip)
+		if exitErr := m.exitError(name); exitErr != nil {
+			return "", exitErr
 		}
-		lastErr = err
-
-		if time.Now().After(deadline) {
-			return fmt.Errorf("SSH not reachable on %s (%s:22) after %s: last error: %w", name, ip, sshReadyMaxWait, lastErr)
-		}
-		if ctx.Err() != nil {
-			return ctx.Err()
+		if probeErr == nil {
+			return ip, nil
 		}
 
-		slog.Info("waiting for SSH", "name", name, "ip", ip, "retry_in", backoff, "err", lastErr)
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return "", fmt.Errorf("SSH not reachable on %s (%s:22) after %s: last error: %w", name, ip, sshReadyMaxWait, probeErr)
+		}
+
+		wait := min(backoff, remaining)
+		slog.Info("waiting for SSH", "name", name, "ip", ip, "retry_in", wait, "err", probeErr)
 		select {
-		case <-time.After(backoff):
+		case <-time.After(wait):
 		case <-ctx.Done():
-			return ctx.Err()
+			return "", ctx.Err()
 		}
 		backoff = min(backoff*2, sshReadyMaxBackoff)
+
+		// A failed lookup keeps the last address, the next attempt tries again.
+		lookupCtx, cancel := context.WithTimeout(ctx, sshReadyAttemptTimeout)
+		newIP, err := m.IPAddress(lookupCtx, name)
+		cancel()
+		if err != nil {
+			slog.Warn("could not read the VM address again, using the last one", "name", name, "ip", ip, "err", err)
+			continue
+		}
+		ip = newIP
 	}
 }
 
@@ -287,12 +316,9 @@ func (m *Manager) probeSSH(ctx context.Context, name, ip string) error {
 	attemptCtx, cancel := context.WithTimeout(ctx, sshReadyAttemptTimeout)
 	defer cancel()
 
-	var buf bytes.Buffer
-	cmd := exec.CommandContext(attemptCtx, binpath.Lookup("sshpass"), m.buildSSHArgs(ip, "true")...)
-	cmd.Stdout = &buf
-	cmd.Stderr = &buf
-	if err := cmd.Run(); err != nil {
-		output := strings.TrimSpace(buf.String())
+	output, err := m.runSSH(attemptCtx, ip, "true")
+	if err != nil {
+		output = strings.TrimSpace(output)
 		if output != "" {
 			return fmt.Errorf("ssh readiness probe %s (%s): %w: %s", name, ip, err, output)
 		}
@@ -336,12 +362,35 @@ func (m *Manager) Delete(ctx context.Context, name string) error {
 	return nil
 }
 
-// buildSSHArgs constructs sshpass + ssh arguments for executing a command in the VM.
-// Uses admin:admin credentials (Cirrus Labs macos base image default).
+// runSSH runs a command in the VM and returns stdout and stderr together.
+// ssh gets the password from a small script (SSH_ASKPASS) and not from a
+// terminal. Tools that fake a terminal, like sshpass, sometimes fail on macOS,
+// and then ssh sends an empty password.
+func (m *Manager) runSSH(ctx context.Context, ip string, args ...string) (string, error) {
+	dir, err := os.MkdirTemp("", "efr-ssh-")
+	if err != nil {
+		return "", fmt.Errorf("create folder for the ssh password script of VM %s: %w", ip, err)
+	}
+	defer func() {
+		_ = os.RemoveAll(dir)
+	}()
+	passwordScript := filepath.Join(dir, "password.sh")
+	if err := os.WriteFile(passwordScript, []byte("#!/bin/sh\necho "+vmPassword+"\n"), 0o700); err != nil {
+		return "", fmt.Errorf("write ssh password script %s for VM %s: %w", passwordScript, ip, err)
+	}
+
+	var buf bytes.Buffer
+	cmd := exec.CommandContext(ctx, binpath.Lookup("ssh"), m.buildSSHArgs(ip, args...)...)
+	cmd.Env = append(os.Environ(), "SSH_ASKPASS="+passwordScript, "SSH_ASKPASS_REQUIRE=force")
+	cmd.Stdout = &buf
+	cmd.Stderr = &buf
+	err = cmd.Run()
+	return buf.String(), err
+}
+
+// buildSSHArgs constructs the ssh arguments for executing a command in the VM.
 func (m *Manager) buildSSHArgs(ip string, args ...string) []string {
 	sshArgs := []string{
-		"-p", "admin",
-		"ssh",
 		"-o", "StrictHostKeyChecking=no",
 		"-o", "UserKnownHostsFile=/dev/null",
 		"-o", "LogLevel=ERROR",
@@ -349,7 +398,7 @@ func (m *Manager) buildSSHArgs(ip string, args ...string) []string {
 		"-o", "PreferredAuthentications=password,keyboard-interactive",
 		"-o", "ConnectTimeout=5",
 		"-o", "ConnectionAttempts=1",
-		"admin@" + ip,
+		vmUser + "@" + ip,
 	}
 	return append(sshArgs, args...)
 }
