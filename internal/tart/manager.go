@@ -229,20 +229,6 @@ func (m *Manager) exitError(name string) error {
 	return fmt.Errorf("VM %s exited before it was ready: %w\n%s", name, process.err, stderr)
 }
 
-// WaitReady waits until the VM accepts SSH logins and returns its IP address.
-// An IP address alone does not prove that the VM runs: tart can return the
-// address of an earlier VM while this one is already exiting.
-func (m *Manager) WaitReady(ctx context.Context, name string) (string, error) {
-	ip, err := m.IPAddress(ctx, name)
-	if err != nil {
-		return "", err
-	}
-	if err := m.waitForSSH(ctx, name, ip); err != nil {
-		return "", err
-	}
-	return ip, nil
-}
-
 // Exec runs a command inside the VM via SSH (using `tart ip` to discover the address).
 // The default Cirrus Labs macos base images use admin:admin credentials.
 // It waits for SSH to become reachable with exponential backoff before executing.
@@ -276,36 +262,41 @@ func (m *Manager) ExecOutput(ctx context.Context, name string, args ...string) (
 	return output, nil
 }
 
-// waitForSSH verifies the actual SSH transport used by Exec instead of only
-// probing TCP port 22. On macOS launchd services, raw Go TCP dials can fail
-// against Tart bridge addresses even when ssh can connect successfully.
-func (m *Manager) waitForSSH(ctx context.Context, name, ip string) error {
+// WaitReady waits until the VM accepts SSH logins and returns its IP address.
+// It logs in with the same SSH command as Exec instead of only probing TCP
+// port 22: on macOS launchd services, raw Go TCP dials can fail against Tart
+// bridge addresses even when ssh can connect successfully.
+// Tart can return the address of an earlier VM, so every attempt reads the
+// address again and then checks that this VM still runs.
+func (m *Manager) WaitReady(ctx context.Context, name string) (string, error) {
 	deadline := time.Now().Add(sshReadyMaxWait)
 	backoff := sshReadyInitialBackoff
-	var lastErr error
 
 	for {
-		err := m.probeSSH(ctx, name, ip)
-		if err == nil {
-			return nil
+		ip, err := m.IPAddress(ctx, name)
+		if err != nil {
+			return "", err
 		}
-		lastErr = err
-
+		probeErr := m.probeSSH(ctx, name, ip)
 		if exitErr := m.exitError(name); exitErr != nil {
-			return exitErr
+			return "", exitErr
 		}
+		if probeErr == nil {
+			return ip, nil
+		}
+
 		if time.Now().After(deadline) {
-			return fmt.Errorf("SSH not reachable on %s (%s:22) after %s: last error: %w", name, ip, sshReadyMaxWait, lastErr)
+			return "", fmt.Errorf("SSH not reachable on %s (%s:22) after %s: last error: %w", name, ip, sshReadyMaxWait, probeErr)
 		}
 		if ctx.Err() != nil {
-			return ctx.Err()
+			return "", ctx.Err()
 		}
 
-		slog.Info("waiting for SSH", "name", name, "ip", ip, "retry_in", backoff, "err", lastErr)
+		slog.Info("waiting for SSH", "name", name, "ip", ip, "retry_in", backoff, "err", probeErr)
 		select {
 		case <-time.After(backoff):
 		case <-ctx.Done():
-			return ctx.Err()
+			return "", ctx.Err()
 		}
 		backoff = min(backoff*2, sshReadyMaxBackoff)
 	}
