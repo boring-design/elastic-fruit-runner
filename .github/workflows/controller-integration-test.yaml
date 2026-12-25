@@ -20,12 +20,13 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # These two start runner containers. Elastic Fruit runners have no Docker.
           - name: PAT
-            runs-on: [self-hosted, linux, arm64]
+            runs-on: ubuntu-latest
             features: ../../features/config,../../features/binpath,../../features/jobstore,../../features/vitals,../../features/management
             needs-app-key: false
           - name: GitHub App
-            runs-on: [self-hosted, linux, arm64]
+            runs-on: ubuntu-latest
             features: ../../features/config,../../features/binpath,../../features/jobstore,../../features/vitals,../../features/management
             needs-app-key: true
           - name: Tart

@@ -53,7 +53,9 @@ echo "connect: no route to host" >&2
 exit 255
 `)
 	resetBinpath(t, dir)
-	restore := setSSHReadyTimings(15*time.Millisecond, time.Millisecond, time.Millisecond, 10*time.Millisecond)
+	// The attempt timeout must leave time to start the fake sshpass on a slow runner,
+	// or the attempt is killed before it prints its error.
+	restore := setSSHReadyTimings(15*time.Millisecond, time.Millisecond, time.Millisecond, 5*time.Second)
 	t.Cleanup(restore)
 
 	m := NewManager()
