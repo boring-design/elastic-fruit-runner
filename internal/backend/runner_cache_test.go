@@ -29,7 +29,7 @@ func resetRunnerTarballCache(t *testing.T) {
 	})
 }
 
-func TestEnsureRunnerTarballCachesAndDeduplicates(t *testing.T) {
+func TestOpenRunnerTarballCachesAndDeduplicates(t *testing.T) {
 	resetRunnerTarballCache(t)
 
 	tarball := filepath.Join(t.TempDir(), "runner.tar.gz")
@@ -67,13 +67,13 @@ func TestEnsureRunnerTarballCachesAndDeduplicates(t *testing.T) {
 
 	// Start two concurrent callers; only one HTTP download should happen.
 	var wg sync.WaitGroup
-	paths := make([]string, 2)
+	files := make([]*os.File, 2)
 	errs := make([]error, 2)
 	for i := range 2 {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
-			paths[idx], errs[idx] = ensureRunnerTarball(context.Background(), "2.339.1", srv.URL)
+			files[idx], errs[idx] = openRunnerTarball(context.Background(), "2.339.1", srv.URL)
 		}(i)
 	}
 	<-started
@@ -85,21 +85,24 @@ func TestEnsureRunnerTarballCachesAndDeduplicates(t *testing.T) {
 		if err != nil {
 			t.Fatalf("caller %d error = %v", i, err)
 		}
+		f := files[i]
+		t.Cleanup(func() { _ = f.Close() })
 	}
-	if paths[0] != paths[1] {
-		t.Fatalf("paths mismatch: %q vs %q", paths[0], paths[1])
+	if files[0].Name() != files[1].Name() {
+		t.Fatalf("paths mismatch: %q vs %q", files[0].Name(), files[1].Name())
 	}
 	if got := calls.Load(); got != 1 {
 		t.Fatalf("HTTP calls for concurrent download = %d, want 1", got)
 	}
 
 	// Second call hits disk cache with zero HTTP calls.
-	cachedPath, err := ensureRunnerTarball(context.Background(), "2.339.1", srv.URL)
+	cachedFile, err := openRunnerTarball(context.Background(), "2.339.1", srv.URL)
 	if err != nil {
-		t.Fatalf("cached ensureRunnerTarball error = %v", err)
+		t.Fatalf("cached openRunnerTarball error = %v", err)
 	}
-	if cachedPath != paths[0] {
-		t.Fatalf("cached path = %q, want %q", cachedPath, paths[0])
+	defer cachedFile.Close()
+	if cachedFile.Name() != files[0].Name() {
+		t.Fatalf("cached path = %q, want %q", cachedFile.Name(), files[0].Name())
 	}
 	if got := calls.Load(); got != 1 {
 		t.Fatalf("HTTP calls after cache hit = %d, want 1", got)
@@ -110,7 +113,7 @@ func TestEnsureRunnerTarballCachesAndDeduplicates(t *testing.T) {
 	}
 }
 
-func TestEnsureRunnerTarballRetriesTransientFailure(t *testing.T) {
+func TestOpenRunnerTarballRetriesTransientFailure(t *testing.T) {
 	resetRunnerTarballCache(t)
 
 	tarball := filepath.Join(t.TempDir(), "runner.tar.gz")
@@ -132,46 +135,66 @@ func TestEnsureRunnerTarballRetriesTransientFailure(t *testing.T) {
 	defer srv.Close()
 	runnerDownloadClient = srv.Client()
 
-	path, err := ensureRunnerTarball(context.Background(), "2.339.1", srv.URL)
+	f, err := openRunnerTarball(context.Background(), "2.339.1", srv.URL)
 	if err != nil {
-		t.Fatalf("ensureRunnerTarball() error = %v", err)
+		t.Fatalf("openRunnerTarball() error = %v", err)
 	}
-	if !isCachedTarballReady(path) {
-		t.Fatalf("cached tarball %s is not ready", path)
+	defer f.Close()
+	if info, err := f.Stat(); err != nil || info.Size() == 0 {
+		t.Fatalf("cached tarball %s is not ready (err=%v)", f.Name(), err)
 	}
 	if got := calls.Load(); got != 2 {
 		t.Fatalf("HTTP calls = %d, want 2", got)
 	}
 }
 
-func TestEnsureRunnerTarballRejectsCorruptArchiveAndInvalidVersion(t *testing.T) {
+func TestOpenRunnerTarballRejectsCorruptArchiveAndTrailer(t *testing.T) {
 	resetRunnerTarballCache(t)
 
-	if _, err := ensureRunnerTarball(context.Background(), "../bad", "https://example.invalid/r.tar.gz"); err == nil {
+	if _, err := openRunnerTarball(context.Background(), "../bad", "https://example.invalid/r.tar.gz"); err == nil {
 		t.Fatal("expected error for invalid version")
 	}
 
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("not a valid gzip archive"))
-	}))
-	defer srv.Close()
-	runnerDownloadClient = srv.Client()
-
-	_, err := ensureRunnerTarball(context.Background(), "2.339.1", srv.URL)
-	if err == nil || !strings.Contains(err.Error(), "validate actions/runner 2.339.1 tarball") {
-		t.Fatalf("ensureRunnerTarball() error = %v, want validation error", err)
-	}
-
-	cacheDir, err := runnerCacheDir()
+	// Valid tar.gz with a corrupted gzip CRC32 trailer (last 8 bytes).
+	validTarball := filepath.Join(t.TempDir(), "runner.tar.gz")
+	writeFakeRunnerTarball(t, validTarball, "2.339.1")
+	corruptTrailer, err := os.ReadFile(validTarball)
 	if err != nil {
-		t.Fatalf("runnerCacheDir: %v", err)
+		t.Fatalf("read fake tarball: %v", err)
 	}
-	entries, err := os.ReadDir(cacheDir)
-	if err != nil {
-		t.Fatalf("ReadDir: %v", err)
-	}
-	if len(entries) != 0 {
-		t.Fatalf("cache dir should be empty after failed download, got %d files", len(entries))
+	corruptTrailer[len(corruptTrailer)-6] ^= 0xff
+
+	for _, tc := range []struct {
+		name string
+		body []byte
+	}{
+		{name: "invalid gzip header", body: []byte("not a valid gzip archive")},
+		{name: "corrupt gzip trailer", body: corruptTrailer},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(tc.body)
+			}))
+			defer srv.Close()
+			runnerDownloadClient = srv.Client()
+
+			_, err := openRunnerTarball(context.Background(), "2.339.1", srv.URL)
+			if err == nil || !strings.Contains(err.Error(), "validate actions/runner 2.339.1 tarball") {
+				t.Fatalf("openRunnerTarball() error = %v, want validation error", err)
+			}
+
+			cacheDir, err := runnerCacheDir()
+			if err != nil {
+				t.Fatalf("runnerCacheDir: %v", err)
+			}
+			entries, err := os.ReadDir(cacheDir)
+			if err != nil {
+				t.Fatalf("ReadDir: %v", err)
+			}
+			if len(entries) != 0 {
+				t.Fatalf("cache dir should be empty after failed download, got %d files", len(entries))
+			}
+		})
 	}
 }

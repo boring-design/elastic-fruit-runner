@@ -130,11 +130,12 @@ func (b *TartBackend) installAndLaunchRunner(ctx context.Context, name, version,
 	}
 
 	if strings.Contains(checkOut, runnerUpgradeNeededMarker) {
-		tarballPath, err := ensureRunnerTarball(ctx, version, url)
+		f, err := openRunnerTarball(ctx, version, url)
 		if err != nil {
 			return fmt.Errorf("prepare cached actions/runner %s for VM %s: %w", version, name, err)
 		}
-		if err := b.streamRunnerTarball(ctx, name, version, tarballPath); err != nil {
+		defer f.Close()
+		if err := b.streamRunnerTarball(ctx, name, version, f); err != nil {
 			return err
 		}
 	}
@@ -145,13 +146,7 @@ func (b *TartBackend) installAndLaunchRunner(ctx context.Context, name, version,
 	return nil
 }
 
-func (b *TartBackend) streamRunnerTarball(ctx context.Context, name, version, tarballPath string) error {
-	f, err := os.Open(tarballPath)
-	if err != nil {
-		return fmt.Errorf("open cached actions/runner %s tarball %s for VM %s: %w", version, tarballPath, name, err)
-	}
-	defer f.Close()
-
+func (b *TartBackend) streamRunnerTarball(ctx context.Context, name, version string, f *os.File) error {
 	b.logger.Info("streaming cached actions/runner tarball into VM", "vm", name, "version", version)
 	if _, err := b.tart.ExecWithInput(ctx, name, f, "tar", "xzf", "-", "-C", `"$HOME/actions-runner"`); err != nil {
 		return fmt.Errorf("extract actions/runner %s in VM %s: %w", version, name, err)

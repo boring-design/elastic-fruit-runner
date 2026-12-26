@@ -27,7 +27,6 @@ const (
 
 type tarballDownload struct {
 	done chan struct{}
-	path string
 	err  error
 }
 
@@ -39,46 +38,60 @@ var (
 	activeTarballDownloads = map[string]*tarballDownload{}
 )
 
-// ensureRunnerTarball returns the local path to a validated cached copy of
+// openRunnerTarball returns an open handle to a validated cached copy of
 // actions/runner for version, downloading it once per version on the host so
-// ephemeral VMs never contend over GitHub downloads on startup.
-func ensureRunnerTarball(ctx context.Context, version, downloadURL string) (string, error) {
+// ephemeral VMs never contend over GitHub downloads on startup. Opening the
+// file under runnerCacheMu keeps the handle valid even if a newer version later
+// prunes the old cache entry on disk.
+func openRunnerTarball(ctx context.Context, version, downloadURL string) (*os.File, error) {
 	if !runnerVersionRe.MatchString(version) {
-		return "", fmt.Errorf("invalid actions/runner version %q for tarball cache", version)
+		return nil, fmt.Errorf("invalid actions/runner version %q for tarball cache", version)
 	}
 	if err := ctx.Err(); err != nil {
-		return "", fmt.Errorf("check actions/runner %s tarball cache: %w", version, err)
+		return nil, fmt.Errorf("check actions/runner %s tarball cache: %w", version, err)
 	}
 
 	dir, err := runnerCacheDir()
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	targetName := runnerTarballPrefix + version + runnerTarballSuffix
 	targetPath := filepath.Join(dir, targetName)
 
-	if isCachedTarballReady(targetPath) {
-		return targetPath, nil
-	}
+	for {
+		runnerCacheMu.Lock()
+		if f, ok := openReadyTarballLocked(targetPath); ok {
+			runnerCacheMu.Unlock()
+			return f, nil
+		}
+		call := getOrStartTarballDownloadLocked(version, dir, targetName, targetPath, downloadURL)
+		runnerCacheMu.Unlock()
 
-	call := getOrStartTarballDownload(version, dir, targetName, targetPath, downloadURL)
-	select {
-	case <-call.done:
-		return call.path, call.err
-	case <-ctx.Done():
-		return "", fmt.Errorf("wait for actions/runner %s tarball cache: %w", version, ctx.Err())
+		select {
+		case <-call.done:
+			if call.err != nil {
+				return nil, call.err
+			}
+		case <-ctx.Done():
+			return nil, fmt.Errorf("wait for actions/runner %s tarball cache: %w", version, ctx.Err())
+		}
 	}
 }
 
-func getOrStartTarballDownload(version, dir, targetName, targetPath, downloadURL string) *tarballDownload {
-	runnerCacheMu.Lock()
-	defer runnerCacheMu.Unlock()
-
-	if isCachedTarballReady(targetPath) {
-		done := make(chan struct{})
-		close(done)
-		return &tarballDownload{done: done, path: targetPath}
+func openReadyTarballLocked(path string) (*os.File, bool) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, false
 	}
+	info, err := f.Stat()
+	if err != nil || info.IsDir() || info.Size() == 0 {
+		_ = f.Close()
+		return nil, false
+	}
+	return f, true
+}
+
+func getOrStartTarballDownloadLocked(version, dir, targetName, targetPath, downloadURL string) *tarballDownload {
 	if existing, ok := activeTarballDownloads[version]; ok {
 		return existing
 	}
@@ -100,7 +113,6 @@ func getOrStartTarballDownload(version, dir, targetName, targetPath, downloadURL
 			call.err = err
 			return
 		}
-		call.path = targetPath
 	}()
 	return call
 }
@@ -121,11 +133,6 @@ func runnerCacheDir() (string, error) {
 	return dir, nil
 }
 
-func isCachedTarballReady(path string) bool {
-	info, err := os.Stat(path)
-	return err == nil && !info.IsDir() && info.Size() > 0
-}
-
 func downloadAndCacheTarball(ctx context.Context, version, dir, targetName, targetPath, downloadURL string) error {
 	slog.Info("downloading actions/runner tarball to host cache", "version", version, "url", downloadURL, "path", targetPath)
 	backoff := runnerDownloadBackoff
@@ -135,7 +142,11 @@ func downloadAndCacheTarball(ctx context.Context, version, dir, targetName, targ
 		lastErr = downloadTarballOnce(ctx, version, dir, targetPath, downloadURL)
 		if lastErr == nil {
 			slog.Info("cached actions/runner tarball on host", "version", version, "path", targetPath)
-			pruneOldRunnerTarballs(dir, targetName)
+			runnerCacheMu.Lock()
+			if len(activeTarballDownloads) <= 1 {
+				pruneOldRunnerTarballsLocked(dir, targetName)
+			}
+			runnerCacheMu.Unlock()
 			return nil
 		}
 		if attempt == runnerDownloadMaxAttempts || ctx.Err() != nil {
@@ -231,10 +242,15 @@ func validateRunnerTarball(path string) error {
 	if !hasRunScript {
 		return fmt.Errorf("tarball %s does not contain run.sh", path)
 	}
+	// Drain any trailing bytes after tar's end-of-archive marker so gzip
+	// verifies its CRC32/ISIZE trailer.
+	if _, err := io.Copy(io.Discard, gz); err != nil {
+		return fmt.Errorf("verify gzip checksum of %s: %w", path, err)
+	}
 	return nil
 }
 
-func pruneOldRunnerTarballs(dir, keepName string) {
+func pruneOldRunnerTarballsLocked(dir, keepName string) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		slog.Warn("list actions/runner cache dir for cleanup", "dir", dir, "err", err)
