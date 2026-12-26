@@ -10,44 +10,44 @@ import (
 	"testing"
 )
 
-func TestStartRunnerScriptUpgradesOutdatedPreinstalledRunner(t *testing.T) {
+func TestCheckAndLaunchRunnerScripts(t *testing.T) {
 	t.Parallel()
 
 	cases := []struct {
 		name             string
 		installedVersion string // empty means no preinstalled runner
 		targetVersion    string
-		wantDownload     bool
+		wantUpgrade      bool
 	}{
 		{
-			name:             "missing runner downloads",
+			name:             "missing runner upgrades",
 			installedVersion: "",
 			targetVersion:    "2.339.1",
-			wantDownload:     true,
+			wantUpgrade:      true,
 		},
 		{
 			name:             "outdated preinstalled runner upgrades",
 			installedVersion: "2.337.0",
 			targetVersion:    "2.339.1",
-			wantDownload:     true,
+			wantUpgrade:      true,
 		},
 		{
 			name:             "numeric version comparison handles multi-digit minor",
 			installedVersion: "2.9.0",
 			targetVersion:    "2.10.0",
-			wantDownload:     true,
+			wantUpgrade:      true,
 		},
 		{
-			name:             "matching preinstalled runner skips download",
+			name:             "matching preinstalled runner skips upgrade",
 			installedVersion: "2.339.1",
 			targetVersion:    "2.339.1",
-			wantDownload:     false,
+			wantUpgrade:      false,
 		},
 		{
-			name:             "newer preinstalled runner skips download",
+			name:             "newer preinstalled runner skips upgrade",
 			installedVersion: "2.340.0",
 			targetVersion:    "2.339.1",
-			wantDownload:     false,
+			wantUpgrade:      false,
 		},
 	}
 
@@ -56,7 +56,6 @@ func TestStartRunnerScriptUpgradesOutdatedPreinstalledRunner(t *testing.T) {
 			t.Parallel()
 
 			home := t.TempDir()
-			binDir := t.TempDir()
 			tarball := filepath.Join(t.TempDir(), "runner.tar.gz")
 			writeFakeRunnerTarball(t, tarball, tc.targetVersion)
 
@@ -71,34 +70,51 @@ func TestStartRunnerScriptUpgradesOutdatedPreinstalledRunner(t *testing.T) {
 				writeFakeRunnerScripts(t, runnerDir, tc.installedVersion)
 			}
 
-			curlMarker := filepath.Join(home, "curl-called")
-			curlPath := filepath.Join(binDir, "curl")
-			curlScript := "#!/bin/sh\nset -e\ntouch \"" + curlMarker + "\"\nout=\"\"\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"-o\" ]; then out=\"$2\"; shift 2; else shift; fi\ndone\ncp \"" + tarball + "\" \"$out\"\n"
-			if err := os.WriteFile(curlPath, []byte(curlScript), 0o755); err != nil {
-				t.Fatalf("write fake curl: %v", err)
-			}
-
-			script := startRunnerScript(tc.targetVersion, "https://example.invalid/runner.tar.gz", "test-jit-token")
-			// Replace background nohup with foreground execution so the test reads /tmp/runner.log deterministically,
-			// and write the runner log inside temp home instead of shared /tmp.
-			runnerLog := filepath.Join(home, "runner.log")
-			script = strings.ReplaceAll(script, "nohup ./run.sh", "./run.sh")
-			script = strings.ReplaceAll(script, "/tmp/runner.log 2>&1 &", runnerLog+" 2>&1")
-
-			cmd := exec.CommandContext(t.Context(), "bash", "-c", script)
-			cmd.Env = []string{
-				"HOME=" + home,
-				"PATH=" + binDir + ":/usr/bin:/bin",
-			}
-			out, err := cmd.CombinedOutput()
+			// Step 1: checkRunnerScript passed via bash -s stdin.
+			checkCmd := exec.CommandContext(t.Context(), "bash", "-s")
+			checkCmd.Stdin = strings.NewReader(checkRunnerScript(tc.targetVersion))
+			checkCmd.Env = []string{"HOME=" + home, "PATH=/usr/bin:/bin"}
+			checkOut, err := checkCmd.CombinedOutput()
 			if err != nil {
-				t.Fatalf("script failed: %v\noutput:\n%s", err, out)
+				t.Fatalf("checkRunnerScript failed: %v\noutput:\n%s", err, checkOut)
 			}
 
-			_, markerErr := os.Stat(curlMarker)
-			downloaded := markerErr == nil
-			if downloaded != tc.wantDownload {
-				t.Fatalf("downloaded = %v, want %v\nscript output:\n%s", downloaded, tc.wantDownload, out)
+			gotUpgrade := strings.Contains(string(checkOut), runnerUpgradeNeededMarker)
+			if gotUpgrade != tc.wantUpgrade {
+				t.Fatalf("upgradeNeeded = %v, want %v\noutput:\n%s", gotUpgrade, tc.wantUpgrade, checkOut)
+			}
+
+			// Step 2: when upgrade is needed, stream tarball into tar xzf - -C "$HOME/actions-runner".
+			if gotUpgrade {
+				if tc.installedVersion != "" {
+					if _, err := os.Stat(filepath.Join(runnerDir, "bin", "stale.dll")); !os.IsNotExist(err) {
+						t.Fatalf("stale.dll still exists before extract (err=%v)", err)
+					}
+				}
+				f, err := os.Open(tarball)
+				if err != nil {
+					t.Fatalf("open tarball: %v", err)
+				}
+				extractCmd := exec.CommandContext(t.Context(), "tar", "xzf", "-", "-C", runnerDir)
+				extractCmd.Stdin = f
+				extractOut, err := extractCmd.CombinedOutput()
+				_ = f.Close()
+				if err != nil {
+					t.Fatalf("tar extract failed: %v\noutput:\n%s", err, extractOut)
+				}
+			}
+
+			// Step 3: launchRunnerScript passed via bash -s stdin.
+			runnerLog := filepath.Join(home, "runner.log")
+			launch := launchRunnerScript("test-jit-token")
+			launch = strings.ReplaceAll(launch, "nohup ./run.sh", "./run.sh")
+			launch = strings.ReplaceAll(launch, "< /dev/null > /tmp/runner.log 2>&1 &", "< /dev/null > "+runnerLog+" 2>&1")
+
+			launchCmd := exec.CommandContext(t.Context(), "bash", "-s")
+			launchCmd.Stdin = strings.NewReader(launch)
+			launchCmd.Env = []string{"HOME=" + home, "PATH=/usr/bin:/bin"}
+			if out, err := launchCmd.CombinedOutput(); err != nil {
+				t.Fatalf("launchRunnerScript failed: %v\noutput:\n%s", err, out)
 			}
 
 			logBytes, err := os.ReadFile(runnerLog)
@@ -106,20 +122,21 @@ func TestStartRunnerScriptUpgradesOutdatedPreinstalledRunner(t *testing.T) {
 				t.Fatalf("read runner log: %v", err)
 			}
 			wantVersion := tc.installedVersion
-			if tc.wantDownload {
+			if tc.wantUpgrade {
 				wantVersion = tc.targetVersion
 			}
 			wantLine := "ran " + wantVersion + " --jitconfig test-jit-token"
 			if !strings.Contains(string(logBytes), wantLine) {
 				t.Fatalf("runner log = %q, want substring %q", string(logBytes), wantLine)
 			}
-
-			if tc.wantDownload && tc.installedVersion != "" {
-				if _, err := os.Stat(filepath.Join(runnerDir, "bin", "stale.dll")); !os.IsNotExist(err) {
-					t.Fatalf("stale.dll still exists after upgrade (err=%v)", err)
-				}
-			}
 		})
+	}
+}
+
+func TestShellSingleQuote(t *testing.T) {
+	t.Parallel()
+	if got := shellSingleQuote("abc'def"); got != `'abc'\''def'` {
+		t.Fatalf("shellSingleQuote() = %q, want %q", got, `'abc'\''def'`)
 	}
 }
 

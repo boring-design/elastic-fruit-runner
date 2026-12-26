@@ -153,6 +153,64 @@ exit 64
 	}
 }
 
+func TestExecWithInputStreamsStdinToSSH(t *testing.T) {
+	dir := t.TempDir()
+	writeFakeSSH(t, dir, `
+while IFS= read -r line; do
+  printf '%s\n' "$line"
+done
+`)
+	writeFakeTart(t, dir, "echo 192.168.64.3\n")
+	resetBinpath(t, dir)
+
+	m := NewManager()
+	got, err := m.ExecWithInput(context.Background(), "vm-1", strings.NewReader("hello-from-stdin\n"), "bash", "-s")
+	if err != nil {
+		t.Fatalf("ExecWithInput() error = %v", err)
+	}
+	if got != "hello-from-stdin\n" {
+		t.Fatalf("ExecWithInput() = %q, want %q", got, "hello-from-stdin\n")
+	}
+}
+
+func TestWaitReadyTracksItsOwnProcessAfterDelete(t *testing.T) {
+	dir := t.TempDir()
+	writeFakeTart(t, dir, `
+if [ "$1" = "run" ]; then
+  /bin/sleep 0.2
+  echo "The number of VMs exceeds the system limit" >&2
+  exit 1
+fi
+if [ "$1" = "delete" ]; then
+  exit 0
+fi
+echo 192.168.64.4
+`)
+	writeFakeSSH(t, dir, "exit 255\n")
+	resetBinpath(t, dir)
+	t.Cleanup(setSSHReadyTimings(10*time.Second, 20*time.Millisecond, 50*time.Millisecond, 2*time.Second))
+
+	m := NewManager()
+	if err := m.Start(context.Background(), "vm-1"); err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := m.WaitReady(context.Background(), "vm-1")
+		errCh <- err
+	}()
+
+	time.Sleep(50 * time.Millisecond)
+	if err := m.Delete(context.Background(), "vm-1"); err != nil {
+		t.Fatalf("Delete() error = %v", err)
+	}
+
+	if err := <-errCh; !errors.Is(err, ErrNoCapacity) {
+		t.Fatalf("WaitReady() error = %v, want ErrNoCapacity even after Delete removed map entry", err)
+	}
+}
+
 func writeFakeSSH(t *testing.T, dir, body string) {
 	t.Helper()
 	path := filepath.Join(dir, "ssh")
