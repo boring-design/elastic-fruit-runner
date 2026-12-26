@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
 	"os/exec"
 	"strings"
 	"time"
@@ -109,13 +110,7 @@ func (b *TartBackend) Run(ctx context.Context, name, jitConfig string) error {
 
 	url := fmt.Sprintf(runnerDownloadURL, version, version)
 
-	// Download or upgrade runner binary when missing or older than the latest
-	// release, then launch it in the background. nohup ensures the runner
-	// process outlives this tart exec call.
-	script := startRunnerScript(version, url, jitConfig)
-
-	if err := b.tart.Exec(ctx, name, "bash", "-c", script); err != nil {
-		err = fmt.Errorf("start runner in VM %s: %w", name, err)
+	if err := b.installAndLaunchRunner(ctx, name, version, url, jitConfig); err != nil {
 		span.RecordError(err)
 		span.SetStatus(codes.Error, err.Error())
 		return err
@@ -123,11 +118,53 @@ func (b *TartBackend) Run(ctx context.Context, name, jitConfig string) error {
 	return nil
 }
 
-// startRunnerScript builds the VM bootstrap command that ensures actions/runner
-// is present and at least `version` before starting it with the JIT config.
-func startRunnerScript(version, url, jitConfig string) string {
-	return fmt.Sprintf(`
-set -euo pipefail
+const runnerUpgradeNeededMarker = "EFR_RUNNER_UPGRADE_NEEDED"
+
+// installAndLaunchRunner ensures actions/runner inside the VM is at least
+// version (streaming the host-cached tarball over local SSH when an upgrade is
+// needed) and starts run.sh in the background with jitConfig.
+func (b *TartBackend) installAndLaunchRunner(ctx context.Context, name, version, url, jitConfig string) error {
+	checkOut, err := b.tart.ExecWithInput(ctx, name, strings.NewReader(checkRunnerScript(version)), "bash", "-s")
+	if err != nil {
+		return fmt.Errorf("check actions/runner in VM %s: %w", name, err)
+	}
+
+	if strings.Contains(checkOut, runnerUpgradeNeededMarker) {
+		tarballPath, err := ensureRunnerTarball(ctx, version, url)
+		if err != nil {
+			return fmt.Errorf("prepare cached actions/runner %s for VM %s: %w", version, name, err)
+		}
+		if err := b.streamRunnerTarball(ctx, name, version, tarballPath); err != nil {
+			return err
+		}
+	}
+
+	if _, err := b.tart.ExecWithInput(ctx, name, strings.NewReader(launchRunnerScript(jitConfig)), "bash", "-s"); err != nil {
+		return fmt.Errorf("start runner in VM %s: %w", name, err)
+	}
+	return nil
+}
+
+func (b *TartBackend) streamRunnerTarball(ctx context.Context, name, version, tarballPath string) error {
+	f, err := os.Open(tarballPath)
+	if err != nil {
+		return fmt.Errorf("open cached actions/runner %s tarball %s for VM %s: %w", version, tarballPath, name, err)
+	}
+	defer f.Close()
+
+	b.logger.Info("streaming cached actions/runner tarball into VM", "vm", name, "version", version)
+	if _, err := b.tart.ExecWithInput(ctx, name, f, "tar", "xzf", "-", "-C", `"$HOME/actions-runner"`); err != nil {
+		return fmt.Errorf("extract actions/runner %s in VM %s: %w", version, name, err)
+	}
+	return nil
+}
+
+// checkRunnerScript checks whether actions/runner is present and at least
+// version. When an upgrade is required it removes stale bin/ and externals/
+// directories and prints runnerUpgradeNeededMarker so the host streams the
+// cached tarball over SSH.
+func checkRunnerScript(version string) string {
+	return fmt.Sprintf(`set -euo pipefail
 mkdir -p "$HOME/actions-runner"
 cd "$HOME/actions-runner"
 
@@ -136,9 +173,9 @@ if [ -x ./config.sh ]; then
   installed=$(./config.sh --version 2>/dev/null | tr -d '[:space:]' || true)
 fi
 
-need_download=0
+need_upgrade=0
 if [ ! -f ./run.sh ] || ! printf '%%s\n' "$installed" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
-  need_download=1
+  need_upgrade=1
 elif awk -v a="$installed" -v b="%s" 'BEGIN {
   na = split(a, pa, "."); nb = split(b, pb, ".");
   n = (na > nb ? na : nb);
@@ -150,20 +187,29 @@ elif awk -v a="$installed" -v b="%s" 'BEGIN {
   }
   exit 1;
 }'; then
-  need_download=1
+  need_upgrade=1
 fi
 
-if [ "$need_download" -eq 1 ]; then
-  echo "Downloading actions/runner %s (installed: ${installed:-none})..."
-  curl -fsSL -o runner.tar.gz "%s"
-  tar -tzf runner.tar.gz >/dev/null
+if [ "$need_upgrade" -eq 1 ]; then
   rm -rf "$HOME/actions-runner/bin" "$HOME/actions-runner/externals"
-  tar xzf runner.tar.gz
-  rm -f runner.tar.gz
+  echo "%s ${installed:-none}"
+else
+  echo "EFR_RUNNER_UP_TO_DATE ${installed}"
 fi
+`, version, runnerUpgradeNeededMarker)
+}
 
-nohup ./run.sh --jitconfig "%s" > /tmp/runner.log 2>&1 &
-`, version, version, url, jitConfig)
+// launchRunnerScript starts the GitHub Actions runner in the background with
+// jitConfig, detaching stdin/stdout/stderr so the SSH session exits promptly.
+func launchRunnerScript(jitConfig string) string {
+	return fmt.Sprintf(`set -euo pipefail
+cd "$HOME/actions-runner"
+nohup ./run.sh --jitconfig %s < /dev/null > /tmp/runner.log 2>&1 &
+`, shellSingleQuote(jitConfig))
+}
+
+func shellSingleQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
 // startVM boots a cloned VM and waits until it accepts SSH logins. When the host already

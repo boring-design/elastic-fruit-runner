@@ -171,14 +171,15 @@ func (m *Manager) Start(ctx context.Context, name string) error {
 
 // IPAddress waits for the VM to get a DHCP address and returns it.
 func (m *Manager) IPAddress(ctx context.Context, name string) (string, error) {
+	return m.ipAddress(ctx, name, m.processFor(name))
+}
+
+func (m *Manager) ipAddress(ctx context.Context, name string, process *vmProcess) (string, error) {
 	ctx, span := tracer.Start(ctx, "tart.ip_address",
 		trace.WithAttributes(attribute.String("vm.name", name)),
 	)
 	defer span.End()
 
-	m.mu.Lock()
-	process := m.processes[name]
-	m.mu.Unlock()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	if process != nil {
@@ -193,7 +194,7 @@ func (m *Manager) IPAddress(ctx context.Context, name string) (string, error) {
 	slog.Debug("waiting for VM IP", "name", name)
 	cmd := exec.CommandContext(ctx, binpath.Lookup("tart"), "ip", name, "--wait", ipAddressWaitSeconds)
 	out, err := cmd.CombinedOutput()
-	if exitErr := m.exitError(name); exitErr != nil {
+	if exitErr := m.exitError(name, process); exitErr != nil {
 		return "", exitErr
 	}
 	if err != nil {
@@ -207,13 +208,15 @@ func (m *Manager) IPAddress(ctx context.Context, name string) (string, error) {
 	return ip, nil
 }
 
-// exitError returns an error when the VM process started by this manager has
-// ended, and nil while the VM runs. It wraps ErrNoCapacity when the host had
-// no free VM slot.
-func (m *Manager) exitError(name string) error {
+func (m *Manager) processFor(name string) *vmProcess {
 	m.mu.Lock()
-	process := m.processes[name]
-	m.mu.Unlock()
+	defer m.mu.Unlock()
+	return m.processes[name]
+}
+
+// exitError returns an error when process has ended, and nil while it runs.
+// It wraps ErrNoCapacity when the host had no free VM slot.
+func (m *Manager) exitError(name string, process *vmProcess) error {
 	if process == nil {
 		return nil
 	}
@@ -239,6 +242,12 @@ func (m *Manager) Exec(ctx context.Context, name string, args ...string) error {
 
 // ExecOutput runs a command inside the VM and returns its output.
 func (m *Manager) ExecOutput(ctx context.Context, name string, args ...string) (string, error) {
+	return m.ExecWithInput(ctx, name, nil, args...)
+}
+
+// ExecWithInput runs a command inside the VM with stdin streamed over SSH
+// and returns its combined output.
+func (m *Manager) ExecWithInput(ctx context.Context, name string, stdin io.Reader, args ...string) (string, error) {
 	ctx, span := tracer.Start(ctx, "tart.ssh_exec",
 		trace.WithAttributes(attribute.String("vm.name", name)),
 	)
@@ -252,7 +261,7 @@ func (m *Manager) ExecOutput(ctx context.Context, name string, args ...string) (
 	}
 
 	slog.Debug("ssh exec in VM", "name", name, "ip", ip)
-	output, err := m.runSSH(ctx, ip, args...)
+	output, err := m.runSSH(ctx, ip, stdin, args...)
 	if err != nil {
 		err = fmt.Errorf("ssh exec %s (%s): %w\n%s", name, ip, err, output)
 		span.RecordError(err)
@@ -269,7 +278,8 @@ func (m *Manager) ExecOutput(ctx context.Context, name string, args ...string) (
 // Tart can return the address of an earlier VM, so it reads the address again
 // after every failed attempt and checks that this VM still runs.
 func (m *Manager) WaitReady(ctx context.Context, name string) (string, error) {
-	ip, err := m.IPAddress(ctx, name)
+	process := m.processFor(name)
+	ip, err := m.ipAddress(ctx, name, process)
 	if err != nil {
 		return "", err
 	}
@@ -279,7 +289,7 @@ func (m *Manager) WaitReady(ctx context.Context, name string) (string, error) {
 
 	for {
 		probeErr := m.probeSSH(ctx, name, ip)
-		if exitErr := m.exitError(name); exitErr != nil {
+		if exitErr := m.exitError(name, process); exitErr != nil {
 			return "", exitErr
 		}
 		if probeErr == nil {
@@ -302,9 +312,12 @@ func (m *Manager) WaitReady(ctx context.Context, name string) (string, error) {
 
 		// A failed lookup keeps the last address, the next attempt tries again.
 		lookupCtx, cancel := context.WithTimeout(ctx, sshReadyAttemptTimeout)
-		newIP, err := m.IPAddress(lookupCtx, name)
+		newIP, err := m.ipAddress(lookupCtx, name, process)
 		cancel()
 		if err != nil {
+			if exitErr := m.exitError(name, process); exitErr != nil {
+				return "", exitErr
+			}
 			slog.Warn("could not read the VM address again, using the last one", "name", name, "ip", ip, "err", err)
 			continue
 		}
@@ -316,7 +329,7 @@ func (m *Manager) probeSSH(ctx context.Context, name, ip string) error {
 	attemptCtx, cancel := context.WithTimeout(ctx, sshReadyAttemptTimeout)
 	defer cancel()
 
-	output, err := m.runSSH(attemptCtx, ip, "true")
+	output, err := m.runSSH(attemptCtx, ip, nil, "true")
 	if err != nil {
 		output = strings.TrimSpace(output)
 		if output != "" {
@@ -366,7 +379,7 @@ func (m *Manager) Delete(ctx context.Context, name string) error {
 // ssh gets the password from a small script (SSH_ASKPASS) and not from a
 // terminal. Tools that fake a terminal, like sshpass, sometimes fail on macOS,
 // and then ssh sends an empty password.
-func (m *Manager) runSSH(ctx context.Context, ip string, args ...string) (string, error) {
+func (m *Manager) runSSH(ctx context.Context, ip string, stdin io.Reader, args ...string) (string, error) {
 	dir, err := os.MkdirTemp("", "efr-ssh-")
 	if err != nil {
 		return "", fmt.Errorf("create folder for the ssh password script of VM %s: %w", ip, err)
@@ -382,6 +395,9 @@ func (m *Manager) runSSH(ctx context.Context, ip string, args ...string) (string
 	var buf bytes.Buffer
 	cmd := exec.CommandContext(ctx, binpath.Lookup("ssh"), m.buildSSHArgs(ip, args...)...)
 	cmd.Env = append(os.Environ(), "SSH_ASKPASS="+passwordScript, "SSH_ASKPASS_REQUIRE=force")
+	if stdin != nil {
+		cmd.Stdin = stdin
+	}
 	cmd.Stdout = &buf
 	cmd.Stderr = &buf
 	err = cmd.Run()
